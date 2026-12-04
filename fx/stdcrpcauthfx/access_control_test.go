@@ -20,6 +20,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func setup(tb testing.TB) *stdcrpcauthfx.AccessControl {
@@ -430,7 +432,7 @@ func validUntil() int64 {
 	return crpcauthtesting.TestClockTime.Add(time.Hour).Unix()
 }
 
-func TestWrapJWKSURLWithoutAudience(t *testing.T) {
+func TestWrapJWKSURL(t *testing.T) {
 	t.Parallel()
 
 	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
@@ -439,16 +441,16 @@ func TestWrapJWKSURLWithoutAudience(t *testing.T) {
 	const issuer = "https://issuer.invalid"
 
 	ac := setupWith(t, map[string]string{
-		"STDCRPCAUTH_TOKEN_ISSUER":      issuer,
-		"STDCRPCAUTH_JWKS_URL":          jwksServer + "/.well-known/jwks.json",
-		"STDCRPCAUTH_ALLOW_NO_AUDIENCE": "true",
+		"STDCRPCAUTH_TOKEN_ISSUER":   issuer,
+		"STDCRPCAUTH_TOKEN_AUDIENCE": crpcauthtesting.TestAudience,
+		"STDCRPCAUTH_JWKS_URL":       jwksServer + "/.well-known/jwks.json",
 	})
 
-	t.Run("token without aud", func(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
 
 		code, claims := serve(t, ac, "Bearer "+signer.SignRaw(t, map[string]any{
-			"iss": issuer, "sub": "user_01", "exp": validUntil(),
+			"iss": issuer, "aud": crpcauthtesting.TestAudience, "sub": "user_01", "exp": validUntil(),
 		}))
 		require.Equal(t, http.StatusOK, code)
 		require.Equal(t, "user_01", claims.Subject)
@@ -458,7 +460,8 @@ func TestWrapJWKSURLWithoutAudience(t *testing.T) {
 		t.Parallel()
 
 		code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, map[string]any{
-			"iss": issuer, "sub": "user_01", "exp": crpcauthtesting.TestClockTime.Add(-time.Hour).Unix(),
+			"iss": issuer, "aud": crpcauthtesting.TestAudience, "sub": "user_01",
+			"exp": crpcauthtesting.TestClockTime.Add(-time.Hour).Unix(),
 		}))
 		require.Equal(t, http.StatusUnauthorized, code)
 	})
@@ -467,13 +470,13 @@ func TestWrapJWKSURLWithoutAudience(t *testing.T) {
 		t.Parallel()
 
 		code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, map[string]any{
-			"iss": "https://other.invalid", "sub": "user_01", "exp": validUntil(),
+			"iss": "https://other.invalid", "aud": crpcauthtesting.TestAudience, "sub": "user_01", "exp": validUntil(),
 		}))
 		require.Equal(t, http.StatusUnauthorized, code)
 	})
 }
 
-func TestNewRequiresAudienceUnlessAllowed(t *testing.T) {
+func TestNewRequiresAudience(t *testing.T) {
 	t.Parallel()
 
 	app := fx.New(
@@ -486,33 +489,47 @@ func TestNewRequiresAudienceUnlessAllowed(t *testing.T) {
 		stdcrpcauthfx.Provide(),
 		fx.Invoke(func(*stdcrpcauthfx.AccessControl) {}),
 	)
-	require.ErrorContains(t, app.Err(), "STDCRPCAUTH_TOKEN_AUDIENCE is required")
+	require.ErrorContains(t, app.Err(), "TOKEN_AUDIENCE")
 }
 
-func TestWrapAudienceEnforcedWhenSet(t *testing.T) {
+func TestWrapAudienceEnforced(t *testing.T) {
 	t.Parallel()
 
 	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
-	ac := setupWith(t, map[string]string{
-		"STDCRPCAUTH_TOKEN_ISSUER":      jwksServer,
-		"STDCRPCAUTH_TOKEN_AUDIENCE":    crpcauthtesting.TestAudience,
-		"STDCRPCAUTH_ALLOW_NO_AUDIENCE": "true", // has no effect while the audience is set
-	})
 
-	for name, aud := range map[string]any{
-		"no aud":    nil,
-		"other aud": "urn:other",
+	var obs *observer.ObservedLogs
+
+	ac := setupWith(t, map[string]string{
+		"STDCRPCAUTH_TOKEN_ISSUER":   jwksServer,
+		"STDCRPCAUTH_TOKEN_AUDIENCE": crpcauthtesting.TestAudience,
+	}, fx.Populate(&obs))
+
+	for name, tc := range map[string]struct {
+		iss, aud string
+		mismatch bool // logged as an audience mismatch
+	}{
+		"no aud":                 {iss: jwksServer, mismatch: true},
+		"other aud":              {iss: jwksServer, aud: "urn:other", mismatch: true},
+		"other iss and aud":      {iss: "https://other.invalid", aud: "urn:other"},
+		"other iss, matched aud": {iss: "https://other.invalid", aud: crpcauthtesting.TestAudience},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			claims := map[string]any{"iss": jwksServer, "sub": "user_01", "exp": validUntil()}
-			if aud != nil {
-				claims["aud"] = aud
+			claims := map[string]any{"iss": tc.iss, "sub": name, "exp": validUntil()}
+			if tc.aud != "" {
+				claims["aud"] = tc.aud
 			}
 
 			code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, claims))
 			require.Equal(t, http.StatusUnauthorized, code)
+
+			logged := obs.FilterMessage("token audience mismatch").FilterField(zap.String("subject", name))
+			if tc.mismatch {
+				require.Equal(t, 1, logged.Len())
+			} else {
+				require.Zero(t, logged.Len())
+			}
 		})
 	}
 }
@@ -522,8 +539,8 @@ func TestWrapValidators(t *testing.T) {
 
 	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
 	ac := setupWith(t, map[string]string{
-		"STDCRPCAUTH_TOKEN_ISSUER":      jwksServer,
-		"STDCRPCAUTH_ALLOW_NO_AUDIENCE": "true",
+		"STDCRPCAUTH_TOKEN_ISSUER":   jwksServer,
+		"STDCRPCAUTH_TOKEN_AUDIENCE": crpcauthtesting.TestAudience,
 	},
 		stdcrpcauthfx.ProvideValidator(func() jwt.Validator { return jwt.ClaimValueIs("client_id", "c1") }),
 		stdcrpcauthfx.ProvideValidator(func() jwt.Validator { return jwt.IsRequired("sid") }),
@@ -541,7 +558,9 @@ func TestWrapValidators(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			claims := map[string]any{"iss": jwksServer, "sub": "user_01", "exp": validUntil()}
+			claims := map[string]any{
+				"iss": jwksServer, "aud": crpcauthtesting.TestAudience, "sub": "user_01", "exp": validUntil(),
+			}
 			maps.Copy(claims, tc.extra)
 
 			code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, claims))
@@ -557,11 +576,11 @@ func TestWrapPassThroughNonJWT(t *testing.T) {
 	_, otherSigner := crpcauthtesting.NewJWKSServer(t, "")
 	ac := setupWith(t, map[string]string{
 		"STDCRPCAUTH_TOKEN_ISSUER":         jwksServer,
-		"STDCRPCAUTH_ALLOW_NO_AUDIENCE":    "true",
+		"STDCRPCAUTH_TOKEN_AUDIENCE":       crpcauthtesting.TestAudience,
 		"STDCRPCAUTH_PASS_THROUGH_NON_JWT": "true",
 	})
 
-	valid := map[string]any{"iss": jwksServer, "sub": "user_01", "exp": validUntil()}
+	valid := map[string]any{"iss": jwksServer, "aud": crpcauthtesting.TestAudience, "sub": "user_01", "exp": validUntil()}
 
 	for name, tc := range map[string]struct {
 		auth    string
