@@ -87,7 +87,7 @@ func (s *TokenSigner) SignWithPermissions(tb testing.TB, subject string, permiss
 }
 
 // SignRaw signs exactly claims, adding nothing (no iss, aud, scope, iat or exp),
-// so tests can shape tokens like any issuer's, such as WorkOS's without aud.
+// so tests can shape tokens exactly, such as ones missing a claim.
 func (s *TokenSigner) SignRaw(tb testing.TB, claims map[string]any) string {
 	tb.Helper()
 

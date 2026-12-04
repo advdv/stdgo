@@ -25,9 +25,10 @@ import (
 // Config holds the OIDC configuration read from environment variables.
 type Config struct {
 	TokenIssuer string `env:"TOKEN_ISSUER,required"`
-	// TokenAudience is the aud claim every token must carry. It is required
-	// unless AllowNoAudience is set.
-	TokenAudience string `env:"TOKEN_AUDIENCE"`
+	// TokenAudience is the aud claim every token must carry. Issuers that
+	// add no aud by default can be configured to: WorkOS, for example, with
+	// a JWT template that sets "aud".
+	TokenAudience string `env:"TOKEN_AUDIENCE,required"`
 	// TenantClaim is the JWT claim path from which to read an opaque tenant
 	// identifier (e.g. "https://example.com/org_id" for an Auth0 namespaced
 	// custom claim, or "tenant_id" for a flat claim). When empty, no tenant
@@ -35,10 +36,6 @@ type Config struct {
 	// value are owned by the consuming application; this package treats it
 	// as an opaque string.
 	TenantClaim string `env:"TENANT_CLAIM"`
-	// AllowNoAudience lets TokenAudience be empty, for issuers whose tokens
-	// carry no aud claim, such as WorkOS. Tokens are then accepted with any
-	// aud claim or none. It has no effect while TokenAudience is set.
-	AllowNoAudience bool `env:"ALLOW_NO_AUDIENCE"`
 	// JWKSURL is where the signing keys are fetched from. When empty, it is
 	// "<TokenIssuer>/.well-known/jwks.json". WorkOS, for example, serves them
 	// at "https://<auth domain>/sso/jwks/<client ID>".
@@ -253,16 +250,30 @@ func (ac *AccessControl) authenticate(_ context.Context, req *http.Request) (any
 	opts := []jwt.ParseOption{
 		jwt.WithKeySet(ac.tokens.set),
 		jwt.WithIssuer(ac.config.TokenIssuer),
+		jwt.WithAudience(ac.config.TokenAudience),
 		jwt.WithClock(ac.clock),
-	}
-	if ac.config.TokenAudience != "" {
-		opts = append(opts, jwt.WithAudience(ac.config.TokenAudience))
 	}
 	for _, v := range ac.validators {
 		opts = append(opts, jwt.WithValidator(v))
 	}
 
 	tok, err := jwt.Parse([]byte(token), opts...)
+	if errors.Is(err, jwt.InvalidAudienceError()) {
+		// A validly signed token for another audience may be a replay attempt,
+		// so it is logged apart from other failures. The signature is verified
+		// before claims are validated, so reading them unverified is safe here.
+		fields := []zap.Field{zap.Error(err), zap.String("expected_audience", ac.config.TokenAudience)}
+		if raw, perr := jwt.ParseInsecure([]byte(token)); perr == nil {
+			iss, _ := raw.Issuer()
+			aud, _ := raw.Audience()
+			sub, _ := raw.Subject()
+			fields = append(fields, zap.String("issuer", iss), zap.Strings("audience", aud), zap.String("subject", sub))
+		}
+
+		ac.logs.Warn("token audience mismatch", fields...)
+
+		return nil, authn.Errorf("invalid token: %v", err)
+	}
 	if err != nil {
 		ac.logs.Warn("JWT validation failed", zap.Error(err))
 
@@ -330,11 +341,6 @@ type Result struct {
 
 // New constructs a new AccessControl and registers its lifecycle hooks.
 func New(params Params) (Result, error) {
-	if params.Config.TokenAudience == "" && !params.Config.AllowNoAudience {
-		return Result{}, errors.New(
-			"STDCRPCAUTH_TOKEN_AUDIENCE is required unless STDCRPCAUTH_ALLOW_NO_AUDIENCE is true")
-	}
-
 	clock := params.Clock
 	if clock == nil {
 		clock = jwt.ClockFunc(time.Now)
@@ -380,7 +386,7 @@ func uniqStrings(in []string) []string {
 // the environment. Like the other stdgo fx modules it reads its configuration
 // from environment variables prefixed with STDCRPCAUTH_ (e.g.
 // STDCRPCAUTH_TOKEN_ISSUER, STDCRPCAUTH_TOKEN_AUDIENCE, STDCRPCAUTH_TENANT_CLAIM,
-// STDCRPCAUTH_ALLOW_NO_AUDIENCE, STDCRPCAUTH_JWKS_URL, STDCRPCAUTH_PASS_THROUGH_NON_JWT).
+// STDCRPCAUTH_JWKS_URL, STDCRPCAUTH_PASS_THROUGH_NON_JWT).
 func Provide() fx.Option {
 	return stdfx.ZapEnvCfgModule[Config]("stdcrpcauth", New)
 }
