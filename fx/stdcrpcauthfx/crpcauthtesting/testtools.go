@@ -86,6 +86,29 @@ func (s *TokenSigner) SignWithPermissions(tb testing.TB, subject string, permiss
 	return string(signed)
 }
 
+// SignRaw signs exactly claims, adding nothing (no iss, aud, scope, iat or exp),
+// so tests can shape tokens exactly, such as ones missing a claim.
+func (s *TokenSigner) SignRaw(tb testing.TB, claims map[string]any) string {
+	tb.Helper()
+
+	builder := jwt.NewBuilder()
+	for k, v := range claims {
+		builder = builder.Claim(k, v)
+	}
+
+	tok, err := builder.Build()
+	if err != nil {
+		tb.Fatalf("testtools: build jwt: %v", err)
+	}
+
+	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.RS256(), s.key))
+	if err != nil {
+		tb.Fatalf("testtools: sign jwt: %v", err)
+	}
+
+	return string(signed)
+}
+
 // SignWithClaims creates a signed JWT with the given subject, scopes (via the
 // "scope" claim) and any number of extra claims. Useful for testing custom
 // claim paths such as tenancy identifiers (e.g. "https://example.com/org_id").

@@ -24,7 +24,10 @@ import (
 
 // Config holds the OIDC configuration read from environment variables.
 type Config struct {
-	TokenIssuer   string `env:"TOKEN_ISSUER,required"`
+	TokenIssuer string `env:"TOKEN_ISSUER,required"`
+	// TokenAudience is the aud claim every token must carry. Issuers that
+	// add no aud by default can be configured to: WorkOS, for example, with
+	// a JWT template that sets "aud".
 	TokenAudience string `env:"TOKEN_AUDIENCE,required"`
 	// TenantClaim is the JWT claim path from which to read an opaque tenant
 	// identifier (e.g. "https://example.com/org_id" for an Auth0 namespaced
@@ -33,6 +36,15 @@ type Config struct {
 	// value are owned by the consuming application; this package treats it
 	// as an opaque string.
 	TenantClaim string `env:"TENANT_CLAIM"`
+	// JWKSURL is where the signing keys are fetched from. When empty, it is
+	// "<TokenIssuer>/.well-known/jwks.json". WorkOS, for example, serves them
+	// at "https://<auth domain>/sso/jwks/<client ID>".
+	JWKSURL string `env:"JWKS_URL"`
+	// PassThroughNonJWT lets a request without a bearer token, or with one
+	// that is not a JWT (such as an API key), through Wrap without claims and
+	// without a scope check, for a later layer to authenticate. A bearer token
+	// that is a JWT but fails verification is still rejected.
+	PassThroughNonJWT bool `env:"PASS_THROUGH_NON_JWT"`
 }
 
 // Claims holds the authentication information extracted from a JWT.
@@ -107,6 +119,16 @@ func ProtoExtensionScope(ext protoreflect.ExtensionType) fx.Option {
 	})
 }
 
+// ProvideValidator returns an fx.Option that provides the jwt.Validator that
+// constructor builds, which every token must pass besides the signature,
+// issuer, audience, and expiry checks, such as a check of an issuer-specific
+// claim.
+func ProvideValidator(constructor any) fx.Option {
+	return fx.Provide(fx.Annotate(constructor,
+		fx.As(new(jwt.Validator)),
+		fx.ResultTags(`group:"stdcrpcauth.validators"`)))
+}
+
 // AccessControl holds all auth state: JWKS cache, config, and the authn middleware.
 type AccessControl struct {
 	config        Config
@@ -114,6 +136,7 @@ type AccessControl struct {
 	cancel        context.CancelFunc
 	clock         jwt.Clock
 	scopeResolver ScopeResolver
+	validators    []jwt.Validator
 
 	tokens struct {
 		set jwk.CachedSet
@@ -123,10 +146,13 @@ type AccessControl struct {
 }
 
 // Wrap returns an HTTP handler that authenticates and authorizes requests.
+// Without a ScopeResolver, it checks no scopes, and only authenticates.
 func (ac *AccessControl) Wrap(handler http.Handler) http.Handler {
 	return ac.middleware.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		passedThrough := ac.config.PassThroughNonJWT && authn.GetInfo(r.Context()) == nil
+
 		procedure, ok := authn.InferProcedure(r.URL)
-		if !ok {
+		if !ok || ac.scopeResolver == nil || passedThrough {
 			handler.ServeHTTP(w, r)
 
 			return
@@ -157,7 +183,10 @@ func (ac *AccessControl) Wrap(handler http.Handler) http.Handler {
 
 // Start initializes the JWKS cache and fetches the initial key set.
 func (ac *AccessControl) Start(ctx context.Context) (err error) {
-	jwksURL := strings.TrimSuffix(ac.config.TokenIssuer, "/") + "/.well-known/jwks.json"
+	jwksURL := ac.config.JWKSURL
+	if jwksURL == "" {
+		jwksURL = strings.TrimSuffix(ac.config.TokenIssuer, "/") + "/.well-known/jwks.json"
+	}
 
 	cacheCtx, cancel := context.WithCancel(context.Background())
 
@@ -201,19 +230,50 @@ func (ac *AccessControl) Stop(_ context.Context) error {
 	return nil
 }
 
+// looksLikeJWT reports whether token has a JWS compact form's three non-empty parts.
+func looksLikeJWT(token string) bool {
+	parts := strings.Split(token, ".")
+
+	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+}
+
 // authenticate is the authn.AuthFunc that verifies the JWT and extracts claims.
 func (ac *AccessControl) authenticate(_ context.Context, req *http.Request) (any, error) {
 	token, ok := authn.BearerToken(req)
+	if ac.config.PassThroughNonJWT && (!ok || !looksLikeJWT(token)) {
+		return nil, nil //nolint:nilnil // authn passes nil info through without claims
+	}
 	if !ok {
 		return nil, authn.Errorf("missing bearer token")
 	}
 
-	tok, err := jwt.Parse([]byte(token),
+	opts := []jwt.ParseOption{
 		jwt.WithKeySet(ac.tokens.set),
 		jwt.WithIssuer(ac.config.TokenIssuer),
 		jwt.WithAudience(ac.config.TokenAudience),
 		jwt.WithClock(ac.clock),
-	)
+	}
+	for _, v := range ac.validators {
+		opts = append(opts, jwt.WithValidator(v))
+	}
+
+	tok, err := jwt.Parse([]byte(token), opts...)
+	if errors.Is(err, jwt.InvalidAudienceError()) {
+		// A validly signed token for another audience may be a replay attempt,
+		// so it is logged apart from other failures. The signature is verified
+		// before claims are validated, so reading them unverified is safe here.
+		fields := []zap.Field{zap.Error(err), zap.String("expected_audience", ac.config.TokenAudience)}
+		if raw, perr := jwt.ParseInsecure([]byte(token)); perr == nil {
+			iss, _ := raw.Issuer()
+			aud, _ := raw.Audience()
+			sub, _ := raw.Subject()
+			fields = append(fields, zap.String("issuer", iss), zap.Strings("audience", aud), zap.String("subject", sub))
+		}
+
+		ac.logs.Warn("token audience mismatch", fields...)
+
+		return nil, authn.Errorf("invalid token: %v", err)
+	}
 	if err != nil {
 		ac.logs.Warn("JWT validation failed", zap.Error(err))
 
@@ -267,8 +327,9 @@ type Params struct {
 
 	Logs          *zap.Logger
 	Config        Config
-	ScopeResolver ScopeResolver
-	Clock         jwt.Clock `optional:"true"`
+	ScopeResolver ScopeResolver   `optional:"true"`
+	Clock         jwt.Clock       `optional:"true"`
+	Validators    []jwt.Validator `group:"stdcrpcauth.validators"`
 }
 
 // Result holds the components produced by this module.
@@ -290,7 +351,9 @@ func New(params Params) (Result, error) {
 		logs:          params.Logs,
 		clock:         clock,
 		scopeResolver: params.ScopeResolver,
+		validators:    params.Validators,
 	}
+
 	accessControl.middleware = authn.NewMiddleware(accessControl.authenticate)
 
 	params.Append(fx.Hook{
@@ -322,7 +385,8 @@ func uniqStrings(in []string) []string {
 // Provide returns an fx.Option that wires the stdauth module with config from
 // the environment. Like the other stdgo fx modules it reads its configuration
 // from environment variables prefixed with STDCRPCAUTH_ (e.g.
-// STDCRPCAUTH_TOKEN_ISSUER, STDCRPCAUTH_TOKEN_AUDIENCE, STDCRPCAUTH_TENANT_CLAIM).
+// STDCRPCAUTH_TOKEN_ISSUER, STDCRPCAUTH_TOKEN_AUDIENCE, STDCRPCAUTH_TENANT_CLAIM,
+// STDCRPCAUTH_JWKS_URL, STDCRPCAUTH_PASS_THROUGH_NON_JWT).
 func Provide() fx.Option {
 	return stdfx.ZapEnvCfgModule[Config]("stdcrpcauth", New)
 }
