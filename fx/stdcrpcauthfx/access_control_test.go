@@ -379,3 +379,238 @@ func TestWrapTenantIDNonStringClaimIsIgnored(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 	require.Empty(t, claims.TenantID)
 }
+
+// setupWith starts AccessControl with env and opts on the test clock, without
+// a ScopeResolver unless opts provide one.
+func setupWith(tb testing.TB, env map[string]string, opts ...fx.Option) *stdcrpcauthfx.AccessControl {
+	tb.Helper()
+
+	var ac *stdcrpcauthfx.AccessControl
+
+	app := fxtest.New(tb, append([]fx.Option{
+		stdzapfx.Fx(),
+		stdzapfx.TestProvide(tb),
+		stdenvcfg.ProvideExplicitEnvironment(env),
+		fx.Supply(fx.Annotate(crpcauthtesting.Clock(), fx.As(new(jwt.Clock)))),
+		stdcrpcauthfx.Provide(),
+		fx.Populate(&ac),
+	}, opts...)...)
+	app.RequireStart()
+	tb.Cleanup(app.RequireStop)
+
+	return ac
+}
+
+// serve sends a procedure request with the Authorization header auth, if any,
+// through ac and returns the status and the claims the handler saw.
+func serve(tb testing.TB, ac *stdcrpcauthfx.AccessControl, auth string) (int, stdcrpcauthfx.Claims) {
+	tb.Helper()
+
+	var claims stdcrpcauthfx.Claims
+
+	handler := ac.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims = stdcrpcauthfx.ClaimsFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequestWithContext(tb.Context(), http.MethodPost,
+		"/fx.stdcrpcauthfx.internal.v1.SystemService/WhoAmI", nil)
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	return rec.Code, claims
+}
+
+// validUntil is an exp claim that the test clock sees as unexpired.
+func validUntil() int64 {
+	return crpcauthtesting.TestClockTime.Add(time.Hour).Unix()
+}
+
+func TestWrapJWKSURLWithoutAudience(t *testing.T) {
+	t.Parallel()
+
+	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
+
+	// The issuer serves no JWKS, so the app starts only when it uses JWKS_URL.
+	const issuer = "https://issuer.invalid"
+
+	ac := setupWith(t, map[string]string{
+		"STDCRPCAUTH_TOKEN_ISSUER":      issuer,
+		"STDCRPCAUTH_JWKS_URL":          jwksServer + "/.well-known/jwks.json",
+		"STDCRPCAUTH_ALLOW_NO_AUDIENCE": "true",
+	})
+
+	t.Run("token without aud", func(t *testing.T) {
+		t.Parallel()
+
+		code, claims := serve(t, ac, "Bearer "+signer.SignRaw(t, map[string]any{
+			"iss": issuer, "sub": "user_01", "exp": validUntil(),
+		}))
+		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, "user_01", claims.Subject)
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		t.Parallel()
+
+		code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, map[string]any{
+			"iss": issuer, "sub": "user_01", "exp": crpcauthtesting.TestClockTime.Add(-time.Hour).Unix(),
+		}))
+		require.Equal(t, http.StatusUnauthorized, code)
+	})
+
+	t.Run("other issuer", func(t *testing.T) {
+		t.Parallel()
+
+		code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, map[string]any{
+			"iss": "https://other.invalid", "sub": "user_01", "exp": validUntil(),
+		}))
+		require.Equal(t, http.StatusUnauthorized, code)
+	})
+}
+
+func TestNewRequiresAudienceUnlessAllowed(t *testing.T) {
+	t.Parallel()
+
+	app := fx.New(
+		fx.NopLogger,
+		stdzapfx.Fx(),
+		stdzapfx.TestProvide(t),
+		stdenvcfg.ProvideExplicitEnvironment(map[string]string{
+			"STDCRPCAUTH_TOKEN_ISSUER": "https://issuer.invalid",
+		}),
+		stdcrpcauthfx.Provide(),
+		fx.Invoke(func(*stdcrpcauthfx.AccessControl) {}),
+	)
+	require.ErrorContains(t, app.Err(), "STDCRPCAUTH_TOKEN_AUDIENCE is required")
+}
+
+func TestWrapAudienceEnforcedWhenSet(t *testing.T) {
+	t.Parallel()
+
+	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
+	ac := setupWith(t, map[string]string{
+		"STDCRPCAUTH_TOKEN_ISSUER":      jwksServer,
+		"STDCRPCAUTH_TOKEN_AUDIENCE":    crpcauthtesting.TestAudience,
+		"STDCRPCAUTH_ALLOW_NO_AUDIENCE": "true", // has no effect while the audience is set
+	})
+
+	for name, aud := range map[string]any{
+		"no aud":    nil,
+		"other aud": "urn:other",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			claims := map[string]any{"iss": jwksServer, "sub": "user_01", "exp": validUntil()}
+			if aud != nil {
+				claims["aud"] = aud
+			}
+
+			code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, claims))
+			require.Equal(t, http.StatusUnauthorized, code)
+		})
+	}
+}
+
+func TestWrapValidators(t *testing.T) {
+	t.Parallel()
+
+	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
+	ac := setupWith(t, map[string]string{
+		"STDCRPCAUTH_TOKEN_ISSUER":      jwksServer,
+		"STDCRPCAUTH_ALLOW_NO_AUDIENCE": "true",
+	},
+		stdcrpcauthfx.ProvideValidator(func() jwt.Validator { return jwt.ClaimValueIs("client_id", "c1") }),
+		stdcrpcauthfx.ProvideValidator(func() jwt.Validator { return jwt.IsRequired("sid") }),
+	)
+
+	for name, tc := range map[string]struct {
+		extra map[string]any
+		code  int
+	}{
+		"passes every validator": {map[string]any{"client_id": "c1", "sid": "s1"}, http.StatusOK},
+		"other client_id":        {map[string]any{"client_id": "c2", "sid": "s1"}, http.StatusUnauthorized},
+		"no client_id":           {map[string]any{"sid": "s1"}, http.StatusUnauthorized},
+		"no sid":                 {map[string]any{"client_id": "c1"}, http.StatusUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			claims := map[string]any{"iss": jwksServer, "sub": "user_01", "exp": validUntil()}
+			maps.Copy(claims, tc.extra)
+
+			code, _ := serve(t, ac, "Bearer "+signer.SignRaw(t, claims))
+			require.Equal(t, tc.code, code)
+		})
+	}
+}
+
+func TestWrapPassThroughNonJWT(t *testing.T) {
+	t.Parallel()
+
+	jwksServer, signer := crpcauthtesting.NewJWKSServer(t, "")
+	_, otherSigner := crpcauthtesting.NewJWKSServer(t, "")
+	ac := setupWith(t, map[string]string{
+		"STDCRPCAUTH_TOKEN_ISSUER":         jwksServer,
+		"STDCRPCAUTH_ALLOW_NO_AUDIENCE":    "true",
+		"STDCRPCAUTH_PASS_THROUGH_NON_JWT": "true",
+	})
+
+	valid := map[string]any{"iss": jwksServer, "sub": "user_01", "exp": validUntil()}
+
+	for name, tc := range map[string]struct {
+		auth    string
+		code    int
+		subject string
+	}{
+		"no header":            {"", http.StatusOK, ""},
+		"API key":              {"Bearer ak_0193_ABCDEF", http.StatusOK, ""},
+		"other scheme":         {"Basic dXNlcjpwYXNz", http.StatusOK, ""},
+		"valid JWT":            {"Bearer " + signer.SignRaw(t, valid), http.StatusOK, "user_01"},
+		"forged JWT":           {"Bearer aaa.bbb.ccc", http.StatusUnauthorized, ""},
+		"JWT signed elsewhere": {"Bearer " + otherSigner.SignRaw(t, valid), http.StatusUnauthorized, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			code, claims := serve(t, ac, tc.auth)
+			require.Equal(t, tc.code, code)
+			require.Equal(t, tc.subject, claims.Subject)
+		})
+	}
+}
+
+func TestWrapPassThroughNonJWTWithScopes(t *testing.T) {
+	t.Parallel()
+
+	ac, signer := setupLocalWithEnv(t, map[string]string{
+		"STDCRPCAUTH_PASS_THROUGH_NON_JWT": "true",
+	})
+
+	t.Run("no header skips the scope check", func(t *testing.T) {
+		t.Parallel()
+
+		code, claims := serve(t, ac, "")
+		require.Equal(t, http.StatusOK, code)
+		require.Empty(t, claims.Subject)
+	})
+
+	t.Run("JWT without the scope", func(t *testing.T) {
+		t.Parallel()
+
+		code, _ := serve(t, ac, "Bearer "+signer.Sign(t, "auth0|user123", []string{"other:write"}))
+		require.Equal(t, http.StatusForbidden, code)
+	})
+
+	t.Run("JWT with the scope", func(t *testing.T) {
+		t.Parallel()
+
+		code, _ := serve(t, ac, "Bearer "+signer.Sign(t, "auth0|user123", []string{"system:read"}))
+		require.Equal(t, http.StatusOK, code)
+	})
+}

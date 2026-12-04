@@ -26,3 +26,6 @@ go.work.sum
 test-report.xml
 .DS_Store
 .env.*
+
+# idea folder from GoLand
+.idea
