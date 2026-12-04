@@ -450,3 +450,130 @@ func TestPrefix(t *testing.T) {
 	require.False(t, accepts(defaultKey, acme))
 	require.False(t, accepts(acmeKey, none))
 }
+
+func TestWithResolver(t *testing.T) {
+	t.Parallel()
+
+	keyID := uuid.NewV7()
+	key, hash, err := stdcrpcapikey.New(keyID)
+	require.NoError(t, err)
+
+	keys := map[uuid.UUID]memKey{keyID: {userID: 1, hash: hash}}
+	lookup := func(_ context.Context, id uuid.UUID) (stdcrpcapikey.Row[int64], error) {
+		k, ok := keys[id]
+		if !ok {
+			return nil, pgx.ErrNoRows
+		}
+
+		return k, nil
+	}
+
+	// call is the state of one call: the token the resolver sees, how often
+	// it ran, and the caller the handler saw.
+	type call struct {
+		token    string
+		resolved int
+		got      stdcrpcapikey.Caller[int64]
+	}
+
+	type callKey struct{}
+
+	// The resolver names user 2 for the token "jwt", and no one otherwise;
+	// "down" stands for a failing database.
+	errDown := errors.New("database down")
+	resolve := func(ctx context.Context) (int64, bool, error) {
+		c := ctx.Value(callKey{}).(*call)
+		c.resolved++
+
+		switch c.token {
+		case "jwt":
+			return 2, true, nil
+		case "down":
+			return 0, false, errDown
+		default:
+			return 0, false, nil
+		}
+	}
+
+	server := connect.NewServer(stdcrpcapikey.NewServerInterceptor(lookup,
+		stdcrpcapikey.WithBootstrapKey(bootstrapKey, createProcedure),
+		stdcrpcapikey.WithResolver(resolve)))
+
+	for _, procedure := range []string{createProcedure, listProcedure} {
+		server.Register(connect.Method{
+			Spec: connect.Spec{Procedure: procedure, StreamType: connect.StreamTypeUnary},
+			Handler: func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+				ctx.Value(callKey{}).(*call).got, _ = stdcrpcapikey.CallerOf[int64](ctx)
+
+				return nil
+			},
+		})
+	}
+
+	for _, tc := range []struct {
+		desc         string
+		procedure    string
+		authz        string
+		token        string
+		want         stdcrpcapikey.Caller[int64]
+		wantCode     connect.Code
+		wantErr      error
+		wantResolved bool
+	}{
+		{desc: "resolved user", authz: "Bearer a.b.c", token: "jwt", want: stdcrpcapikey.Caller[int64]{UserID: 2}, wantResolved: true},
+		{desc: "resolved without header", token: "jwt", want: stdcrpcapikey.Caller[int64]{UserID: 2}, wantResolved: true},
+		{desc: "not resolved", authz: "Bearer a.b.c", wantCode: connect.CodeUnauthenticated, wantResolved: true},
+		{desc: "no header, not resolved", wantCode: connect.CodeUnauthenticated, wantResolved: true},
+		{desc: "resolver fails", authz: "Bearer a.b.c", token: "down", wantErr: errDown, wantResolved: true},
+		{desc: "API key", authz: "Bearer " + key, token: "jwt", want: stdcrpcapikey.Caller[int64]{UserID: 1}},
+		{desc: "invalid API key", authz: "Bearer ak_" + uuid.NewV7().String() + "_X", token: "jwt", wantCode: connect.CodeUnauthenticated},
+		{desc: "bootstrap key", procedure: createProcedure, authz: "Bearer " + bootstrapKey, token: "jwt", want: stdcrpcapikey.Caller[int64]{Bootstrap: true}},
+		{desc: "bootstrap key elsewhere", authz: "Bearer " + bootstrapKey, token: "jwt", wantCode: connect.CodePermissionDenied},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+
+			procedure := tc.procedure
+			if procedure == "" {
+				procedure = listProcedure
+			}
+
+			info := &connect.CallInfo{}
+			if tc.authz != "" {
+				info.RequestHeader().Set("Authorization", tc.authz)
+			}
+
+			c := &call{token: tc.token}
+			err := server.Call(context.WithValue(t.Context(), callKey{}, c), procedure, info, nil)
+
+			wantResolved := 0
+			if tc.wantResolved {
+				wantResolved = 1
+			}
+
+			require.Equal(t, wantResolved, c.resolved, "resolver calls")
+
+			switch {
+			case tc.wantErr != nil:
+				require.ErrorIs(t, err, tc.wantErr)
+				require.NotEqual(t, connect.CodeUnauthenticated, connect.CodeOf(err))
+			case tc.wantCode != 0:
+				require.Equal(t, tc.wantCode, connect.CodeOf(err), "error: %v", err)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, tc.want, c.got)
+			}
+		})
+	}
+}
+
+func TestWithResolverOfOtherUIDPanics(t *testing.T) {
+	t.Parallel()
+
+	lookup := func(context.Context, uuid.UUID) (stdcrpcapikey.Row[int64], error) { return nil, pgx.ErrNoRows }
+	resolve := func(context.Context) (uuid.UUID, bool, error) { return uuid.UUID{}, false, nil }
+
+	require.Panics(t, func() {
+		stdcrpcapikey.NewServerInterceptor(lookup, stdcrpcapikey.WithResolver(resolve))
+	})
+}

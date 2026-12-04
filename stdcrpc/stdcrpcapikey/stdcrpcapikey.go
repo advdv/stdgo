@@ -25,6 +25,10 @@
 // An optional bootstrap key, [WithBootstrapKey], belongs to no user and may
 // only call the procedures it is given, such as those that create a system's
 // first user and its key.
+//
+// An optional resolver, [WithResolver], names the caller of a call that
+// carries no API key, such as one that an HTTP middleware authenticated with
+// a JWT before the call reached the interceptor.
 package stdcrpcapikey
 
 import (
@@ -34,6 +38,7 @@ import (
 	"crypto/subtle"
 	"encoding"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 
@@ -177,6 +182,9 @@ type options struct {
 	prefix              string
 	bootstrapKey        string
 	bootstrapProcedures map[string]bool
+	// resolve is the func(context.Context) (UID, bool, error) of
+	// WithResolver, which NewServerInterceptor checks against its UID.
+	resolve any
 }
 
 // newOptions returns the defaults with opts applied.
@@ -215,12 +223,25 @@ func WithBootstrapKey(key string, procedures ...string) Option {
 	}
 }
 
+// WithResolver makes [NewServerInterceptor] call resolve for a call without a
+// bearer token, or with one that is neither the bootstrap key nor starts with
+// the key prefix, such as a JWT that an HTTP middleware verified. When resolve
+// reports ok, the call proceeds as the user with userID; otherwise it fails
+// with UNAUTHENTICATED as without the option. An error of resolve fails the
+// call with that error. Keys with the prefix never reach resolve, so with an
+// empty [WithPrefix], only calls without a bearer token do. UID must be the
+// interceptor's, or NewServerInterceptor panics. [New] ignores it.
+func WithResolver[UID any](resolve func(ctx context.Context) (userID UID, ok bool, err error)) Option {
+	return func(o *options) { o.resolve = resolve }
+}
+
 // NewServerInterceptor returns the interceptor that authenticates every RPC
 // with the key in its "Authorization: Bearer <key>" header, and puts the
 // [Caller] in the context. It fails a call with UNAUTHENTICATED, the same
 // error whichever way the key is wrong: no key, a key of another form, one no
 // stored key has the ID or the hash of, and one that expired. Go infers its
-// type arguments from lookup. Install it inside an interceptor that logs and
+// type arguments from lookup. With [WithResolver], a call without an API key
+// goes to the resolver instead. Install it inside an interceptor that logs and
 // maps errors, and before any that reads the request message, such as
 // validation, so a call without a valid key is never decoded.
 func NewServerInterceptor[KID, UID any, PKID interface {
@@ -228,6 +249,15 @@ func NewServerInterceptor[KID, UID any, PKID interface {
 	encoding.TextUnmarshaler
 }](lookup Lookup[KID, UID], opts ...Option) connect.ServerInterceptor {
 	cfg := newOptions(opts)
+
+	var resolve func(context.Context) (UID, bool, error)
+	if cfg.resolve != nil {
+		var ok bool
+		if resolve, ok = cfg.resolve.(func(context.Context) (UID, bool, error)); !ok {
+			panic(fmt.Sprintf("stdcrpcapikey: WithResolver got %T, want func(context.Context) (%T, bool, error)",
+				cfg.resolve, *new(UID)))
+		}
+	}
 
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
@@ -239,19 +269,19 @@ func NewServerInterceptor[KID, UID any, PKID interface {
 			}
 
 			scheme, key, ok := strings.Cut(header, " ")
-			if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" {
-				return unauthenticated
-			}
+			hasKey := ok && strings.EqualFold(scheme, "Bearer") && key != ""
 
 			var caller Caller[UID]
 
-			if cfg.bootstrapKey != "" && subtle.ConstantTimeCompare([]byte(key), []byte(cfg.bootstrapKey)) == 1 {
+			switch {
+			case hasKey && cfg.bootstrapKey != "" &&
+				subtle.ConstantTimeCompare([]byte(key), []byte(cfg.bootstrapKey)) == 1:
 				if !cfg.bootstrapProcedures[spec.Procedure] {
 					return connect.NewError(connect.CodePermissionDenied, "the bootstrap key may not call "+spec.Procedure)
 				}
 
 				caller = Caller[UID]{Bootstrap: true}
-			} else {
+			case hasKey && (resolve == nil || strings.HasPrefix(key, cfg.prefix)):
 				userID, err := authenticate[KID, PKID](ctx, lookup, cfg.prefix, key)
 				if errors.Is(err, errUnauthenticated) {
 					return unauthenticated
@@ -260,6 +290,19 @@ func NewServerInterceptor[KID, UID any, PKID interface {
 				}
 
 				caller = Caller[UID]{UserID: userID}
+			case resolve != nil:
+				userID, ok, err := resolve(ctx)
+				if err != nil {
+					return errors.Wrap(err, "resolve caller")
+				}
+
+				if !ok {
+					return unauthenticated
+				}
+
+				caller = Caller[UID]{UserID: userID}
+			default:
+				return unauthenticated
 			}
 
 			return next(context.WithValue(ctx, callerKey{}, caller), spec, stream)

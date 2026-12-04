@@ -23,12 +23,19 @@ func WithTestClaims(ctx context.Context, c Claims) context.Context {
 // The real Wrap() code path (scope resolution, permission checking) still runs.
 func TestProvide() fx.Option {
 	return fx.Module("stdcrpcauth-test",
-		fx.Provide(func(logs *zap.Logger, sr ScopeResolver) *AccessControl {
-			ac := &AccessControl{
-				logs:          logs,
-				scopeResolver: sr,
+		fx.Provide(func(p struct {
+			fx.In
+
+			Logs          *zap.Logger
+			ScopeResolver ScopeResolver `optional:"true"`
+		},
+		) *AccessControl {
+			accessControl := &AccessControl{
+				logs:          p.Logs,
+				scopeResolver: p.ScopeResolver,
 			}
-			ac.middleware = authn.NewMiddleware(
+
+			accessControl.middleware = authn.NewMiddleware(
 				func(_ context.Context, req *http.Request) (any, error) {
 					claims, ok := req.Context().Value(testClaimsKey{}).(Claims)
 					if !ok {
@@ -39,7 +46,7 @@ func TestProvide() fx.Option {
 				},
 			)
 
-			return ac
+			return accessControl
 		}),
 	)
 }
