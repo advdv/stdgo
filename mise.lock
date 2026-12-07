@@ -191,8 +191,8 @@ checksum = "sha256:b1dd189f5a4d38484176dd5be3b651eb7cbc0b78eaf4bb9715738aa24edec
 url = "https://github.com/magefile/mage/releases/download/v1.17.2/mage_1.17.2_Linux-64bit.tar.gz"
 
 [tools.mage."platforms.macos-arm64"]
-checksum = "sha256:5fd6f61170bb7584a4ca3ce4fd01137fe5a8edaf6c096d9f2ad30754d1d92797"
-url = "https://github.com/magefile/mage/releases/download/v1.17.2/mage_1.17.2_macOS-ARM64.tar.gz"
+checksum = "sha256:bb43eec76388b1445c4ce019c5ac3bb305a56f77c5f580c5067871ff01ea7741"
+url = "https://github.com/magefile/mage/releases/download/v1.17.2/mage_1.17.2_macOS-64bit.tar.gz"
 
 [tools.mage."platforms.macos-x64"]
 checksum = "sha256:bb43eec76388b1445c4ce019c5ac3bb305a56f77c5f580c5067871ff01ea7741"
