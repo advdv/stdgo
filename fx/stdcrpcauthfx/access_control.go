@@ -40,11 +40,6 @@ type Config struct {
 	// "<TokenIssuer>/.well-known/jwks.json". WorkOS, for example, serves them
 	// at "https://<auth domain>/sso/jwks/<client ID>".
 	JWKSURL string `env:"JWKS_URL"`
-	// PassThroughNonJWT lets a request without a bearer token, or with one
-	// that is not a JWT (such as an API key), through Wrap without claims and
-	// without a scope check, for a later layer to authenticate. A bearer token
-	// that is a JWT but fails verification is still rejected.
-	PassThroughNonJWT bool `env:"PASS_THROUGH_NON_JWT"`
 }
 
 // Claims holds the authentication information extracted from a JWT.
@@ -149,10 +144,8 @@ type AccessControl struct {
 // Without a ScopeResolver, it checks no scopes, and only authenticates.
 func (ac *AccessControl) Wrap(handler http.Handler) http.Handler {
 	return ac.middleware.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		passedThrough := ac.config.PassThroughNonJWT && authn.GetInfo(r.Context()) == nil
-
 		procedure, ok := authn.InferProcedure(r.URL)
-		if !ok || ac.scopeResolver == nil || passedThrough {
+		if !ok || ac.scopeResolver == nil {
 			handler.ServeHTTP(w, r)
 
 			return
@@ -230,19 +223,9 @@ func (ac *AccessControl) Stop(_ context.Context) error {
 	return nil
 }
 
-// looksLikeJWT reports whether token has a JWS compact form's three non-empty parts.
-func looksLikeJWT(token string) bool {
-	parts := strings.Split(token, ".")
-
-	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
-}
-
 // authenticate is the authn.AuthFunc that verifies the JWT and extracts claims.
 func (ac *AccessControl) authenticate(_ context.Context, req *http.Request) (any, error) {
 	token, ok := authn.BearerToken(req)
-	if ac.config.PassThroughNonJWT && (!ok || !looksLikeJWT(token)) {
-		return nil, nil //nolint:nilnil // authn passes nil info through without claims
-	}
 	if !ok {
 		return nil, authn.Errorf("missing bearer token")
 	}
@@ -386,7 +369,7 @@ func uniqStrings(in []string) []string {
 // the environment. Like the other stdgo fx modules it reads its configuration
 // from environment variables prefixed with STDCRPCAUTH_ (e.g.
 // STDCRPCAUTH_TOKEN_ISSUER, STDCRPCAUTH_TOKEN_AUDIENCE, STDCRPCAUTH_TENANT_CLAIM,
-// STDCRPCAUTH_JWKS_URL, STDCRPCAUTH_PASS_THROUGH_NON_JWT).
+// STDCRPCAUTH_JWKS_URL).
 func Provide() fx.Option {
 	return stdfx.ZapEnvCfgModule[Config]("stdcrpcauth", New)
 }
