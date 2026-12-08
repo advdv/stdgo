@@ -2,6 +2,8 @@
 package stdpgxtxfx
 
 import (
+	"strings"
+
 	"github.com/advdv/stdgo/fx/stdpgxfx"
 	"github.com/advdv/stdgo/stdfx"
 	"github.com/advdv/stdgo/stdtx"
@@ -83,8 +85,11 @@ func Provide(applicationName string) fx.Option {
 			base.ConnConfig.RuntimeParams["application_name"] = applicationName + "-ro"
 			// Make read-only a property of the pool rather than only of the transactions the
 			// read-only transactor begins, so queries on the pool outside a transaction (such
-			// as health checks) can't write either.
-			base.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+			// as health checks) can't write either. It goes in "options", after any options the
+			// URL has, rather than in a startup parameter of its own: proxies such as Neon's pass
+			// "options" on to the server but drop startup parameters they don't know.
+			base.ConnConfig.RuntimeParams["options"] = strings.TrimSpace(
+				base.ConnConfig.RuntimeParams["options"] + " -c default_transaction_read_only=on")
 			return base
 		}),
 	)

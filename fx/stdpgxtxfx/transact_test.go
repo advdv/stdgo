@@ -110,6 +110,38 @@ func TestReadOnlyPoolIsReadOnlyOutsideTransactions(t *testing.T) {
 	}
 }
 
+// The read-only pool keeps the options of its connection string, such as
+// those a provider needs to route the connection, and adds its own to them.
+func TestReadOnlyPoolKeepsConnectionOptions(t *testing.T) {
+	t.Parallel()
+
+	var deps struct {
+		fx.In
+		RO *pgxpool.Pool `name:"ro"`
+	}
+
+	app := fxtest.New(t,
+		stdenvcfg.ProvideExplicitEnvironment(nil),
+		stdzapfx.Fx(),
+		stdzapfx.TestProvide(t),
+		stdpgxtestfx.Provide(t, stdtestpg.Image, pgtestdb.NoopMigrator{}, stdpgxfx.NewPgxV5Driver(), "rw", "ro"),
+		stdpgxtxfx.TestProvide("testapp", "postgres", "postgres"),
+		fx.Decorate(func(base *pgxpool.Config) *pgxpool.Config {
+			base.ConnConfig.RuntimeParams["options"] = "-c statement_timeout=4321"
+			return base
+		}),
+		fx.Populate(&deps),
+	)
+	app.RequireStart()
+	t.Cleanup(app.RequireStop)
+
+	var readOnly, timeout string
+	require.NoError(t, deps.RO.QueryRow(t.Context(),
+		`SELECT current_setting('transaction_read_only'), current_setting('statement_timeout')`).Scan(&readOnly, &timeout))
+	require.Equal(t, "on", readOnly)
+	require.Equal(t, "4321ms", timeout)
+}
+
 // Transactions log the statements they run at debug, below the info level
 // that services log at, unless configured otherwise.
 func TestStatementLogLevel(t *testing.T) {
