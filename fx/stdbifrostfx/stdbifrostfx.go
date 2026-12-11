@@ -4,10 +4,13 @@
 // OpenAI-compatible API, and is the place for Bifrost's own features, such as
 // its x-bf-* request headers.
 //
-// The client asks for log probabilities rather than text: [Client.FirstToken]
-// returns how likely the model finds each token it considered as the first of
-// its answer, so callers compute decisions from them instead of asking the
-// model for a score.
+// For decisions and scores the client asks for log probabilities rather than
+// text: [Client.FirstToken] returns how likely the model finds each token it
+// considered as the first of its answer, so callers compute decisions from them
+// instead of asking the model for a score. [Client.Complete] returns the
+// model's answer as text, for explanations that people read, such as why a
+// decision is uncertain; never use its text for a score, a confidence or a
+// decision.
 package stdbifrostfx
 
 import (
@@ -32,6 +35,10 @@ var ErrRejected = errors.New("stdbifrostfx: rejected")
 // ErrNoLogprobs reports that the model answered without log probabilities,
 // such as when Bifrost routes it to a provider that has none.
 var ErrNoLogprobs = errors.New("stdbifrostfx: no logprobs")
+
+// ErrNoAnswer reports that the model answered without text, such as with no
+// choice at all, or only with whitespace.
+var ErrNoAnswer = errors.New("stdbifrostfx: no answer")
 
 // Config configures the module, from the environment with the STDBIFROST_ prefix.
 type Config struct {
@@ -84,33 +91,16 @@ type Image struct {
 // model answers without log probabilities. Its errors never quote the
 // response body, which may quote the prompt.
 func (c *Client) FirstToken(ctx context.Context, prompt string, images ...Image) (map[string]float64, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
-	defer cancel()
-
-	var resp chatResponse
-
-	err := requests.URL(c.cfg.URL).
-		Client(c.http).
-		Path("/v1/chat/completions").
-		BodyJSON(chatRequest{
-			Model:           c.cfg.Model,
-			Messages:        []message{{Role: "user", Content: content(prompt, images)}},
-			MaxTokens:       1,
-			Logprobs:        true,
-			TopLogprobs:     MaxCandidates,
-			ReasoningEffort: "none",
-		}).
-		ToJSON(&resp).
-		Fetch(ctx)
-
-	var response *requests.ResponseError
-	if errors.As(err, &response) && response.StatusCode >= 400 && response.StatusCode < 500 &&
-		response.StatusCode != http.StatusTooManyRequests {
-		return nil, errors.Wrapf(errors.Mark(err, ErrRejected), "chat completion: status %d", response.StatusCode)
-	}
-
+	resp, err := c.chat(ctx, chatRequest{
+		Model:           c.cfg.Model,
+		Messages:        []message{{Role: "user", Content: content(prompt, images)}},
+		MaxTokens:       1,
+		Logprobs:        true,
+		TopLogprobs:     MaxCandidates,
+		ReasoningEffort: "none",
+	})
 	if err != nil {
-		return nil, errors.Wrap(err, "chat completion")
+		return nil, err
 	}
 
 	if len(resp.Choices) == 0 || resp.Choices[0].Logprobs == nil || len(resp.Choices[0].Logprobs.Content) == 0 {
@@ -130,6 +120,73 @@ func (c *Client) FirstToken(ctx context.Context, prompt string, images ...Image)
 	}
 
 	return out, nil
+}
+
+// Complete asks the model prompt for an answer of at most maxTokens tokens,
+// without reasoning first and at temperature 0, and returns the answer's text
+// with surrounding whitespace trimmed. An answer the model had to stop at
+// maxTokens is returned as far as it got. Images follow the prompt, in order,
+// for a model that reads images; a prompt can refer to them by position.
+//
+// The text is for people to read, such as why a decision is uncertain: never
+// compute a score, a confidence or a decision from it, but from
+// [Client.FirstToken].
+//
+// It fails with [ErrRejected] when the gateway refuses the request, such as
+// with images for a model that reads none, and with [ErrNoAnswer] when the
+// model answers without text. Its errors never quote the request or the
+// response body, which may quote the prompt or the answer.
+func (c *Client) Complete(ctx context.Context, prompt string, maxTokens int, images ...Image) (string, error) {
+	resp, err := c.chat(ctx, textRequest{
+		Model:           c.cfg.Model,
+		Messages:        []message{{Role: "user", Content: content(prompt, images)}},
+		MaxTokens:       maxTokens,
+		ReasoningEffort: "none",
+	})
+	if err != nil {
+		return "", err
+	}
+
+	if len(resp.Choices) == 0 || resp.Choices[0].Message == nil {
+		return "", errors.WithStack(ErrNoAnswer)
+	}
+
+	answer := strings.TrimSpace(resp.Choices[0].Message.Content)
+	if answer == "" {
+		return "", errors.WithStack(ErrNoAnswer)
+	}
+
+	return answer, nil
+}
+
+// chat sends body as a chat completion request, within the configured
+// timeout, and reads the response. It marks the gateway's refusals with
+// [ErrRejected], and its errors never quote either body.
+func (c *Client) chat(ctx context.Context, body any) (chatResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+
+	var resp chatResponse
+
+	err := requests.URL(c.cfg.URL).
+		Client(c.http).
+		Path("/v1/chat/completions").
+		BodyJSON(body).
+		ToJSON(&resp).
+		Fetch(ctx)
+
+	var response *requests.ResponseError
+	if errors.As(err, &response) && response.StatusCode >= 400 && response.StatusCode < 500 &&
+		response.StatusCode != http.StatusTooManyRequests {
+		return chatResponse{}, errors.Wrapf(errors.Mark(err, ErrRejected),
+			"chat completion: status %d", response.StatusCode)
+	}
+
+	if err != nil {
+		return chatResponse{}, errors.Wrap(err, "chat completion")
+	}
+
+	return resp, nil
 }
 
 // message is a message of a chat completion.
@@ -183,6 +240,19 @@ type chatRequest struct {
 	ReasoningEffort string `json:"reasoning_effort"`
 }
 
+// textRequest is the body of a chat completion request for text, which asks
+// for no log probabilities. It is a type of its own, so that chatRequest, whose
+// bodies services replay from recordings, stays as it is.
+type textRequest struct {
+	Model       string    `json:"model"`
+	Messages    []message `json:"messages"`
+	MaxTokens   int       `json:"max_tokens"`
+	Temperature float64   `json:"temperature"`
+	// ReasoningEffort "none" keeps reasoning models from spending the answer's
+	// tokens on reasoning.
+	ReasoningEffort string `json:"reasoning_effort"`
+}
+
 // candidate is a token the model considered, with its log probability.
 type candidate struct {
 	Token   string  `json:"token"`
@@ -192,6 +262,9 @@ type candidate struct {
 // chatResponse is the part of a chat completion response the client reads.
 type chatResponse struct {
 	Choices []struct {
+		Message *struct {
+			Content string `json:"content"`
+		} `json:"message"`
 		Logprobs *struct {
 			Content []struct {
 				candidate
