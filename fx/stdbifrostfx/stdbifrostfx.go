@@ -122,27 +122,11 @@ func (c *Client) FirstToken(ctx context.Context, prompt string, images ...Image)
 	return out, nil
 }
 
-// The reasoning efforts that [Client.Complete] takes, as Bifrost's
-// reasoning_effort. A provider may take other values, such as "minimal";
-// models that do not reason ignore it.
-const (
-	// ReasoningDefault sends no reasoning effort, so the model reasons as
-	// much as its provider does by default.
-	ReasoningDefault = ""
-	// ReasoningNone keeps the model from reasoning: it answers straight away.
-	ReasoningNone = "none"
-	// ReasoningLow lets the model reason a little before it answers.
-	ReasoningLow = "low"
-	// ReasoningMedium lets the model reason more before it answers.
-	ReasoningMedium = "medium"
-	// ReasoningHigh lets the model reason the most before it answers.
-	ReasoningHigh = "high"
-)
-
 // Complete asks the model prompt for an answer of at most maxTokens tokens,
-// at temperature 0, after reasoning as much as effort says, such as
-// [ReasoningNone], and returns the answer's text with surrounding whitespace
-// trimmed. Reasoning counts against maxTokens, so a model that reasons needs
+// at temperature 0, and returns the answer's text with surrounding whitespace
+// trimmed. It sends effort as the request's reasoning_effort, as it is: which
+// values a model takes, such as "none" or "high", is up to the gateway and the
+// provider. Reasoning counts against maxTokens, so a model that reasons needs
 // more of them, or it may stop before it answers. An answer the model had to
 // stop at maxTokens is returned as far as it got. Images follow the prompt, in
 // order, for a model that reads images; a prompt can refer to them by
@@ -267,12 +251,11 @@ type chatRequest struct {
 // for no log probabilities. It is a type of its own, so that chatRequest, whose
 // bodies services replay from recordings, stays as it is.
 type textRequest struct {
-	Model       string    `json:"model"`
-	Messages    []message `json:"messages"`
-	MaxTokens   int       `json:"max_tokens"`
-	Temperature float64   `json:"temperature"`
-	// ReasoningEffort is left out when empty, for the provider's default.
-	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Model           string    `json:"model"`
+	Messages        []message `json:"messages"`
+	MaxTokens       int       `json:"max_tokens"`
+	Temperature     float64   `json:"temperature"`
+	ReasoningEffort string    `json:"reasoning_effort"`
 }
 
 // candidate is a token the model considered, with its log probability.
