@@ -200,7 +200,7 @@ func TestCompleteReturnsTheTrimmedAnswer(t *testing.T) {
 	client, got := setup(t, http.StatusOK,
 		`{"choices":[{"message":{"role":"assistant","content":"\n The certificate is not labelled ENG1. \n"}}]}`)
 
-	answer, err := client.Complete(t.Context(), "Why?", 80)
+	answer, err := client.Complete(t.Context(), "Why?", 80, stdbifrostfx.ReasoningNone)
 	require.NoError(t, err)
 	require.Equal(t, "The certificate is not labelled ENG1.", answer)
 
@@ -221,7 +221,7 @@ func TestCompleteRequestBody(t *testing.T) {
 
 	client, got := rawBodies(t, http.StatusOK, `{"choices":[{"message":{"content":"Because."}}]}`)
 
-	_, err := client.Complete(t.Context(), "Why?", 80)
+	_, err := client.Complete(t.Context(), "Why?", 80, stdbifrostfx.ReasoningNone)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		`{"model":"provider/model","messages":[{"role":"user","content":"Why?"}],` +
@@ -234,7 +234,7 @@ func TestCompleteSendsImagesAfterThePrompt(t *testing.T) {
 
 	client, got := setup(t, http.StatusOK, `{"choices":[{"message":{"content":"It is a medical."}}]}`)
 
-	_, err := client.Complete(t.Context(), "What is this?", 80,
+	_, err := client.Complete(t.Context(), "What is this?", 80, stdbifrostfx.ReasoningNone,
 		stdbifrostfx.Image{MediaType: "image/png", Data: []byte("\x89PNG")},
 		stdbifrostfx.Image{MediaType: "image/jpeg", Data: []byte("\xff\xd8")})
 	require.NoError(t, err)
@@ -260,7 +260,7 @@ func TestCompleteIsRejectedOnClientErrorsButNotOnRateLimits(t *testing.T) {
 
 			client, _ := setup(t, status, `{"error":{"message":"the prompt, quoted"}}`)
 
-			_, err := client.Complete(t.Context(), "the request's prompt", 80)
+			_, err := client.Complete(t.Context(), "the request's prompt", 80, stdbifrostfx.ReasoningNone)
 			require.Error(t, err)
 			require.Equal(t, rejected, errors.Is(err, stdbifrostfx.ErrRejected), err)
 			require.NotContains(t, err.Error(), "the prompt, quoted")
@@ -284,8 +284,30 @@ func TestCompleteWithoutAnAnswerFails(t *testing.T) {
 
 			client, _ := setup(t, http.StatusOK, body)
 
-			_, err := client.Complete(t.Context(), "Why?", 80)
+			_, err := client.Complete(t.Context(), "Why?", 80, stdbifrostfx.ReasoningNone)
 			require.ErrorIs(t, err, stdbifrostfx.ErrNoAnswer)
+		})
+	}
+}
+
+func TestCompleteSendsTheReasoningEffort(t *testing.T) {
+	t.Parallel()
+
+	for effort, want := range map[string]string{
+		stdbifrostfx.ReasoningNone:    `"max_tokens":80,"temperature":0,"reasoning_effort":"none"}`,
+		stdbifrostfx.ReasoningHigh:    `"max_tokens":80,"temperature":0,"reasoning_effort":"high"}`,
+		stdbifrostfx.ReasoningDefault: `"max_tokens":80,"temperature":0}`,
+	} {
+		t.Run(effort, func(t *testing.T) {
+			t.Parallel()
+
+			client, got := rawBodies(t, http.StatusOK, `{"choices":[{"message":{"content":"Because."}}]}`)
+
+			_, err := client.Complete(t.Context(), "Why?", 80, effort)
+			require.NoError(t, err)
+			require.Equal(t, []string{
+				`{"model":"provider/model","messages":[{"role":"user","content":"Why?"}],` + want,
+			}, *got)
 		})
 	}
 }

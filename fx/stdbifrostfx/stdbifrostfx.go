@@ -122,11 +122,31 @@ func (c *Client) FirstToken(ctx context.Context, prompt string, images ...Image)
 	return out, nil
 }
 
+// The reasoning efforts that [Client.Complete] takes, as Bifrost's
+// reasoning_effort. A provider may take other values, such as "minimal";
+// models that do not reason ignore it.
+const (
+	// ReasoningDefault sends no reasoning effort, so the model reasons as
+	// much as its provider does by default.
+	ReasoningDefault = ""
+	// ReasoningNone keeps the model from reasoning: it answers straight away.
+	ReasoningNone = "none"
+	// ReasoningLow lets the model reason a little before it answers.
+	ReasoningLow = "low"
+	// ReasoningMedium lets the model reason more before it answers.
+	ReasoningMedium = "medium"
+	// ReasoningHigh lets the model reason the most before it answers.
+	ReasoningHigh = "high"
+)
+
 // Complete asks the model prompt for an answer of at most maxTokens tokens,
-// without reasoning first and at temperature 0, and returns the answer's text
-// with surrounding whitespace trimmed. An answer the model had to stop at
-// maxTokens is returned as far as it got. Images follow the prompt, in order,
-// for a model that reads images; a prompt can refer to them by position.
+// at temperature 0, after reasoning as much as effort says, such as
+// [ReasoningNone], and returns the answer's text with surrounding whitespace
+// trimmed. Reasoning counts against maxTokens, so a model that reasons needs
+// more of them, or it may stop before it answers. An answer the model had to
+// stop at maxTokens is returned as far as it got. Images follow the prompt, in
+// order, for a model that reads images; a prompt can refer to them by
+// position.
 //
 // The text is for people to read, such as why a decision is uncertain: never
 // compute a score, a confidence or a decision from it, but from
@@ -134,14 +154,17 @@ func (c *Client) FirstToken(ctx context.Context, prompt string, images ...Image)
 //
 // It fails with [ErrRejected] when the gateway refuses the request, such as
 // with images for a model that reads none, and with [ErrNoAnswer] when the
-// model answers without text. Its errors never quote the request or the
-// response body, which may quote the prompt or the answer.
-func (c *Client) Complete(ctx context.Context, prompt string, maxTokens int, images ...Image) (string, error) {
+// model answers without text, such as when it reasoned until maxTokens. Its
+// errors never quote the request or the response body, which may quote the
+// prompt or the answer.
+func (c *Client) Complete(
+	ctx context.Context, prompt string, maxTokens int, effort string, images ...Image,
+) (string, error) {
 	resp, err := c.chat(ctx, textRequest{
 		Model:           c.cfg.Model,
 		Messages:        []message{{Role: "user", Content: content(prompt, images)}},
 		MaxTokens:       maxTokens,
-		ReasoningEffort: "none",
+		ReasoningEffort: effort,
 	})
 	if err != nil {
 		return "", err
@@ -248,9 +271,8 @@ type textRequest struct {
 	Messages    []message `json:"messages"`
 	MaxTokens   int       `json:"max_tokens"`
 	Temperature float64   `json:"temperature"`
-	// ReasoningEffort "none" keeps reasoning models from spending the answer's
-	// tokens on reasoning.
-	ReasoningEffort string `json:"reasoning_effort"`
+	// ReasoningEffort is left out when empty, for the provider's default.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // candidate is a token the model considered, with its log probability.
